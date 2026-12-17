@@ -10,6 +10,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -18,11 +20,15 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 @SuppressLint("MissingPermission")
 public class MainActivity extends Activity implements BtTastiera.Ascolto {
@@ -31,9 +37,14 @@ public class MainActivity extends Activity implements BtTastiera.Ascolto {
     private static final int[][] TASTI = { // {modifier, usage HID}
         {0x02, 0x00}, {0x00, 0x2C}, {0x00, 0x28}, {0x00, 0x29}, {0x00, 0x6A}
     };
+    /** Nomi accettati dal comando remoto /premi?tasto=..., nello stesso ordine di NOMI. */
+    private static final String[] CODICI = {"shift", "spazio", "invio", "esc", "f15"};
     private static final int RICHIESTA_PERMESSI = 1;
 
     private BtTastiera tastiera;
+    private ServerComandi server;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private TextView remoto;
     private SharedPreferences prefs;
     private TextView log, stato;
     private Spinner tasto, pc;
@@ -52,6 +63,9 @@ public class MainActivity extends Activity implements BtTastiera.Ascolto {
         root.setFitsSystemWindows(true);
         // Android toglie la tastiera appena l'app esce dal primo piano (anche a schermo spento)
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // ...e anche se il tablet si blocca: l'app resta visibile sopra la schermata di blocco
+        setShowWhenLocked(true);
+        setTurnScreenOn(true);
 
         TextView titolo = new TextView(this);
         titolo.setText("Tastiera Bluetooth per il PC");
@@ -108,6 +122,19 @@ public class MainActivity extends Activity implements BtTastiera.Ascolto {
         });
         root.addView(premi);
 
+        remoto = new TextView(this);
+        remoto.setTextIsSelectable(true);
+        remoto.setPadding(0, pad / 2, 0, pad / 4);
+        root.addView(remoto);
+        Button nuovoToken = new Button(this);
+        nuovoToken.setText("Nuovo token remoto");
+        nuovoToken.setOnClickListener(v -> {
+            prefs.edit().putString("token", nuovoToken()).apply();
+            avviaServer();
+            append("Token remoto cambiato: aggiorna i link salvati");
+        });
+        root.addView(nuovoToken);
+
         log = new TextView(this);
         log.setTypeface(android.graphics.Typeface.MONOSPACE);
         log.setTextSize(12);
@@ -117,6 +144,7 @@ public class MainActivity extends Activity implements BtTastiera.Ascolto {
 
         setContentView(root);
         stato(false, null);
+        avviaServer();
 
         if (Build.VERSION.SDK_INT >= 31 && !permessiOk()) {
             requestPermissions(new String[]{
@@ -139,8 +167,8 @@ public class MainActivity extends Activity implements BtTastiera.Ascolto {
     }
 
     private void parti() {
+        tastiera.avvia(); // prima: inizializza l'adattatore che serve all'elenco
         caricaDispositivi();
-        tastiera.avvia();
     }
 
     private void caricaDispositivi() {
@@ -160,11 +188,62 @@ public class MainActivity extends Activity implements BtTastiera.Ascolto {
 
     private BluetoothDevice scelto() {
         int i = pc.getSelectedItemPosition();
-        return i >= 0 && i < dispositivi.size() ? dispositivi.get(i) : null;
+        if (i >= 0 && i < dispositivi.size()) return dispositivi.get(i);
+        return tastiera.dispositivo(prefs.getString("pc", null)); // ultimo PC usato
     }
 
     @Override
-    public void log(String messaggio) { append(messaggio); }
+    public void log(String messaggio) {
+        if (Looper.myLooper() == Looper.getMainLooper()) append(messaggio);
+        else ui.post(() -> append(messaggio));
+    }
+
+    private static String nuovoToken() {
+        byte[] b = new byte[16];
+        new SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder();
+        for (byte x : b) sb.append(String.format("%02x", x & 0xff));
+        return sb.toString();
+    }
+
+    /** (Ri)avvia il server dei comandi remoti e mostra gli URL da usare. */
+    private void avviaServer() {
+        if (server != null) server.ferma();
+        String token = prefs.getString("token", null);
+        if (token == null) {
+            token = nuovoToken();
+            prefs.edit().putString("token", token).apply();
+        }
+        server = new ServerComandi(token, new ServerComandi.Gestore() {
+            @Override public String premi(String nome) {
+                int i = Arrays.asList(CODICI).indexOf(nome.toLowerCase(Locale.ROOT));
+                if (i < 0) return "ERRORE: tasto sconosciuto, usa " + String.join("|", CODICI);
+                return sulThreadUi(() -> tastiera.premi(TASTI[i][0], TASTI[i][1], scelto()));
+            }
+            @Override public String stato() { return sulThreadUi(tastiera::descriviStato); }
+            @Override public void log(String m) { MainActivity.this.log(m); }
+        });
+        server.avvia();
+        StringBuilder sb = new StringBuilder("Comando remoto (stessa rete o Tailscale):");
+        for (String ip : ServerComandi.indirizzi()) {
+            sb.append("\nhttp://").append(ip).append(':').append(ServerComandi.PORTA)
+              .append("/premi?token=").append(token);
+        }
+        remoto.setText(sb);
+    }
+
+    private interface Calcolo { String calcola(); }
+
+    /** Il server gira su un altro thread: Bluetooth e interfaccia vanno toccati dal thread principale. */
+    private String sulThreadUi(Calcolo c) {
+        FutureTask<String> f = new FutureTask<>(c::calcola);
+        ui.post(f);
+        try {
+            return f.get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return "ERRORE: l'app non risponde (" + e + ")";
+        }
+    }
 
     @Override
     public void stato(boolean registrata, BluetoothDevice connesso) {
@@ -192,6 +271,7 @@ public class MainActivity extends Activity implements BtTastiera.Ascolto {
 
     @Override
     protected void onDestroy() {
+        if (server != null) server.ferma();
         tastiera.ferma();
         super.onDestroy();
     }

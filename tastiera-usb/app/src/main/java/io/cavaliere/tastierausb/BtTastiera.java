@@ -121,6 +121,11 @@ final class BtTastiera {
         return adapter == null ? new ArrayList<>() : new ArrayList<>(adapter.getBondedDevices());
     }
 
+    BluetoothDevice dispositivo(String indirizzo) {
+        return adapter == null || indirizzo == null || !BluetoothAdapter.checkBluetoothAddress(indirizzo)
+            ? null : adapter.getRemoteDevice(indirizzo);
+    }
+
     void connetti(BluetoothDevice pc) {
         if (hid == null || !registrata) { ascolto.log("ERRORE: tastiera non ancora registrata"); return; }
         ascolto.log("Collego " + nome(pc) + "...");
@@ -128,21 +133,34 @@ final class BtTastiera {
     }
 
     /** Preme e rilascia un tasto; se il PC non e' collegato prima lo ricollega (serve per svegliarlo). */
-    void premi(int modifier, int key, BluetoothDevice pc) {
-        if (hid == null || !registrata) { ascolto.log("ERRORE: tastiera non ancora registrata"); return; }
-        if (connesso != null) { invia(modifier, key); return; }
-        if (pc == null) { ascolto.log("ERRORE: scegli prima il PC"); return; }
+    /** Restituisce l'esito (anche per i comandi remoti); da chiamare sul thread principale. */
+    String premi(int modifier, int key, BluetoothDevice pc) {
+        if (hid == null || !registrata) return esito("ERRORE: tastiera non registrata (app non in primo piano?)");
+        if (connesso != null) return invia(modifier, key);
+        if (pc == null) return esito("ERRORE: scegli prima il PC");
         inAttesa = new int[]{modifier, key};
         connetti(pc);
+        return "PC non collegato: lo ricollego e invio il tasto appena risponde";
     }
 
-    private void invia(int modifier, int key) {
+    String descriviStato() {
+        return !registrata ? "Tastiera non registrata (app non in primo piano?)"
+            : connesso == null ? "Pronta, PC non collegato (si ricollega al primo tasto)"
+            : "Pronta, collegata a " + nome(connesso);
+    }
+
+    private String invia(int modifier, int key) {
         BluetoothDevice d = connesso;
         boolean ok = hid.sendReport(d, REPORT_ID, bytes(modifier, 0, key, 0, 0, 0, 0, 0));
         ui.postDelayed(() -> {
             if (hid != null) hid.sendReport(d, REPORT_ID, new byte[8]);
         }, 80);
-        ascolto.log(ok ? "Tasto inviato a " + nome(d) : "ERRORE: invio fallito");
+        return esito(ok ? "Tasto inviato a " + nome(d) : "ERRORE: invio fallito");
+    }
+
+    private String esito(String s) {
+        ascolto.log(s);
+        return s;
     }
 
     void ferma() {
